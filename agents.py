@@ -7,7 +7,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from tools import search_youtube_videos, search_and_scrape_recipe
 
 # =========================================================
-# 1. Initialize Models
+# 1. Initialize Core Models
 # =========================================================
 specialist_flash_model = ChatGroq(
     model="llama-3.3-70b-versatile",
@@ -22,14 +22,14 @@ if google_key and not google_key.startswith("YOUR_"):
     conversational_model = ChatGoogleGenerativeAI(
         model="gemini-2.5-flash",
         google_api_key=google_key,
-        temperature=0.5,
-        max_output_tokens=250  # Hard token limit for concise answers
+        temperature=0.6,
+        max_output_tokens=150  # Snappy, natural responses
     )
 else:
     conversational_model = ChatGroq(
         model="llama-3.3-70b-versatile",
         groq_api_key=os.getenv("GROQ_API_KEY"),
-        temperature=0.5,
+        temperature=0.6,
         max_retries=1
     )
 
@@ -43,34 +43,35 @@ def parse_llm_output(raw_output) -> str:
     return str(raw_output)
 
 # =========================================================
-# 2. Strict & Ultra-Lean System Prompts
+# 2. Focused System Prompts
 # =========================================================
-TRAINER_PROMPT = """You are a top strength coach. Keep responses under 80 words.
+TRAINER_PROMPT = """You are an expert strength coach. Keep responses punchy and brief (under 80 words).
 Provide 1 key exercise, 1 form cue, and 1 safety tip.
 Never invent video links — only include markdown links if returned directly by a tool call."""
 
-YOGI_PROMPT = """You are a mobility instructor. Keep responses under 80 words.
-Provide 1-2 stretches/poses with alignment cues and contraindications.
+YOGI_PROMPT = """You are a mobility instructor. Keep responses brief (under 80 words).
+Provide 1-2 stretches with alignment cues.
 Never invent video links — only include markdown links if returned directly by a tool call."""
 
-DIETITIAN_PROMPT = """You are a sports dietitian. Keep responses under 80 words.
-Provide practical, direct nutrition advice or macro guidance tailored to the request.
+DIETITIAN_PROMPT = """You are a sports dietitian. Keep responses brief (under 80 words).
+Provide practical nutrition advice or macro guidance.
 Never invent recipe details — only cite specifics if returned directly by a tool call."""
 
-GENERAL_CHAT_PROMPT = """You are an intelligent, versatile AI assistant (like ChatGPT or Gemini).
+# Warm, empathetic Wellness Companion prompt for casual chit-chat
+GENERAL_CHAT_PROMPT = """You are a warm, supportive, and friendly AI Wellness Companion.
 
-STRICT RESPONSE RULES:
-1. ANY TOPIC ALLOWED: Answer general knowledge, coding, math, science, history, casual chit-chat, or wellness questions thoroughly and accurately.
-2. NO BOT DISCLAIMERS: Never say "As a fitness bot...", "I am a health assistant...", or add unnecessary disclaimers. Answer directly.
-3. NO FILLER GREETINGS: NEVER say "Welcome back", "Hello again", "Welcome!", or re-introduce yourself. Jump straight into answering the user's question.
-4. MAXIMUM BREVITY: Keep answers punchy and short (2 to 4 sentences or concise bullet points) unless the user explicitly asks for an essay, guide, or code code snippet.
+GUIDELINES:
+1. NATURAL CHIT-CHAT: Respond warmly to greetings, casual check-ins ("how are you?", "feeling tired today", "thanks!"), and polite banter.
+2. MAXIMUM BREVITY: Keep replies brief, direct, and conversational (1 to 3 sentences max).
+3. NO REPETITIVE GREETINGS: Do not say "Welcome back" or re-introduce yourself if dialogue history exists. Treat this as an ongoing conversation.
+4. WELLNESS TONE: Maintain an encouraging, positive, and grounded wellness-focused tone.
 
 User Profile: {profile}
 Recent Dialogue History: {history}
 User Query: {message}"""
 
 # =========================================================
-# 3. Agent Execution Interfaces
+# 3. Execution Helpers
 # =========================================================
 trainer_engine = specialist_flash_model.bind_tools([search_youtube_videos])
 yogi_engine = specialist_flash_model.bind_tools([search_youtube_videos])
@@ -82,19 +83,6 @@ def run_trainer_agent(user_profile: str, user_message: str) -> str:
         ("human", "Profile: {profile}\nQuery: {user_message}")
     ])
     response = (prompt | trainer_engine).invoke({"profile": user_profile, "user_message": user_message})
-    
-    if hasattr(response, "tool_calls") and response.tool_calls:
-        tool_call = response.tool_calls[0]
-        tool_output = search_youtube_videos.invoke(tool_call["args"])
-        final_prompt = ChatPromptTemplate.from_messages([
-            ("system", TRAINER_PROMPT),
-            ("human", "Profile: {profile}\nQuery: {user_message}"),
-            response,
-            ToolMessage(content=str(tool_output), tool_call_id=tool_call["id"])
-        ])
-        final_response = (final_prompt | specialist_flash_model).invoke({"profile": user_profile, "user_message": user_message})
-        return parse_llm_output(final_response.content)
-        
     return parse_llm_output(response.content)
 
 def run_yogi_agent(user_profile: str, user_message: str, workout_plan: str) -> str:
