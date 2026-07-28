@@ -11,7 +11,7 @@ from agents import (
 )
 from database import get_user_profile_string, get_recent_history, save_chat_message
 
-# Keywords to detect if a query requires specialist domain agents
+# Regex pattern matching for domain specialists
 TRAINER_PATTERNS = r"\b(workout|exercise|gym|lift|bench|squat|deadlift|biceps|triceps|chest|legs|cardio|hiit|sets|reps|pushup|pullup|training|workout plan)\b"
 YOGI_PATTERNS = r"\b(yoga|stretch|stretching|mobility|flexibility|pose|asana|hamstring|hip opener|joint pain|lower back)\b"
 DIETITIAN_PATTERNS = r"\b(diet|nutrition|calories|protein|macros|meal|recipe|eat|food|carbs|fat|calorie|supplement)\b"
@@ -34,7 +34,7 @@ class WellnessState(TypedDict):
     final_output: str
 
 # =========================================================
-# 2. Graph Node Functions (Specialist Graph)
+# 2. Graph Node Functions
 # =========================================================
 def initialize_context_node(state: WellnessState) -> Dict[str, Any]:
     profile = get_user_profile_string(state["user_id"])
@@ -93,7 +93,7 @@ def route_specialists_conditional(state: WellnessState) -> List[str]:
     }
     return [mapping[a] for a in agents if a in mapping]
 
-# Construct Specialist Graph
+# Build Graph
 workflow = StateGraph(WellnessState)
 workflow.add_node("initialize_context_node", initialize_context_node)
 workflow.add_node("route_specialist_node", route_specialist_node)
@@ -123,7 +123,7 @@ workflow.add_edge("compile_plan_node", END)
 wellness_orchestrator = workflow.compile()
 
 # =========================================================
-# 3. Smart Master Entrypoint
+# 3. Main Orchestration Logic
 # =========================================================
 def execute_wellness_orchestration(user_id: str, user_message: str) -> str:
     cleaned_message = user_message.strip()
@@ -131,38 +131,35 @@ def execute_wellness_orchestration(user_id: str, user_message: str) -> str:
         return "How can I help you today?"
 
     msg_lower = cleaned_message.lower().strip("!.,?")
-    
-    # Check user history to determine if this is a returning visitor
     history = get_recent_history(user_id, turns=4)
     is_returning_user = bool(history)
 
     # ---------------------------------------------------------
-    # STEP 1: Handle Greetings (User-Aware & Instant Return)
+    # 1. Simple Greetings -> Immediate Context-Aware Reply
     # ---------------------------------------------------------
     if msg_lower in GREETINGS:
         if is_returning_user:
-            response = "Hi, great to see you back! What are we focusing on today?"
+            response = "Hey, great to see you back! How are you feeling today?"
         else:
-            response = "Welcome! I'm your AI health and wellness assistant. How can I help you get started?"
+            response = "Hello! I'm your wellness companion. How can I help you today?"
 
         save_chat_message(user_id, "user", cleaned_message)
         save_chat_message(user_id, "assistant", response)
         return response
 
     # ---------------------------------------------------------
-    # STEP 2: Check query domain (Wellness vs General Chat)
+    # 2. Check if the query requires specific wellness specialists
     # ---------------------------------------------------------
-    is_wellness_query = bool(
+    is_specialist_query = bool(
         re.search(TRAINER_PATTERNS, msg_lower) or
         re.search(YOGI_PATTERNS, msg_lower) or
         re.search(DIETITIAN_PATTERNS, msg_lower)
     )
 
     # ---------------------------------------------------------
-    # STEP 3A: General Chit-Chat / Math / Science / Out of Bounds
-    # Direct connect to LLM (Zero agent steps in middle)
+    # 3. Casual Conversation / Check-ins -> Single Fast LLM Call
     # ---------------------------------------------------------
-    if not is_wellness_query:
+    if not is_specialist_query:
         profile = get_user_profile_string(user_id)
         final_output = run_general_chat_agent(
             user_message=cleaned_message,
@@ -174,8 +171,7 @@ def execute_wellness_orchestration(user_id: str, user_message: str) -> str:
         return final_output
 
     # ---------------------------------------------------------
-    # STEP 3B: Specific Wellness Query
-    # Execute Specialist Agent Graph
+    # 4. Specialist Workouts / Stretches / Nutrition -> Graph Execution
     # ---------------------------------------------------------
     try:
         initial_inputs: WellnessState = {
@@ -192,7 +188,7 @@ def execute_wellness_orchestration(user_id: str, user_message: str) -> str:
         }
 
         final_state = wellness_orchestrator.invoke(initial_inputs)
-        final_output = final_state.get("final_output", "How can I help with your fitness or diet?")
+        final_output = final_state.get("final_output", "How can I help with your workouts or diet?")
 
         save_chat_message(user_id, "user", cleaned_message)
         save_chat_message(user_id, "assistant", final_output)
