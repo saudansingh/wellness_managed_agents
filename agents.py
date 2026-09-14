@@ -10,7 +10,7 @@ from tools import search_youtube_videos, search_and_scrape_recipe
 # 1. Initialize Core Models
 # =========================================================
 specialist_flash_model = ChatGroq(
-    model="llama-3.3-70b-versatile",
+    model="openai/gpt-oss-120b",
     groq_api_key=os.getenv("GROQ_API_KEY"),
     temperature=0.3,
     max_retries=1,
@@ -27,7 +27,7 @@ if google_key and not google_key.startswith("YOUR_"):
     )
 else:
     conversational_model = ChatGroq(
-        model="llama-3.3-70b-versatile",
+        model="openai/gpt-oss-120b",
         groq_api_key=os.getenv("GROQ_API_KEY"),
         temperature=0.6,
         max_retries=1
