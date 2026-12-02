@@ -1,145 +1,195 @@
 import os
+import time
+
 import requests
 from bs4 import BeautifulSoup
 from googleapiclient.discovery import build
 from langchain_core.tools import tool
-from google import genai
 
 # =========================================================
-# Authentication Configuration
+# Config helpers (read lazily so load order of .env never matters)
 # =========================================================
-YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "")
-GOOGLE_SEARCH_API_KEY = os.getenv("GOOGLE_SEARCH_API_KEY", "")
-GOOGLE_CX = os.getenv("GOOGLE_CX", "")
-API_KEY = os.getenv("GOOGLE_API_KEY") or GOOGLE_SEARCH_API_KEY
+def _env(name: str) -> str:
+    value = os.getenv(name, "")
+    return "" if value.startswith("YOUR_") else value
+
+
+# =========================================================
+# Tiny TTL cache: saves YouTube quota (100 units/search) and latency
+# =========================================================
+_CACHE: dict = {}
+_CACHE_TTL_SECONDS = 3600
+_CACHE_MAX_ENTRIES = 200
+
+
+def _cache_get(key):
+    entry = _CACHE.get(key)
+    if not entry:
+        return None
+    stored_at, value = entry
+    if time.monotonic() - stored_at > _CACHE_TTL_SECONDS:
+        _CACHE.pop(key, None)
+        return None
+    return value
+
+
+def _cache_set(key, value):
+    if len(_CACHE) >= _CACHE_MAX_ENTRIES:
+        oldest = min(_CACHE, key=lambda k: _CACHE[k][0])
+        _CACHE.pop(oldest, None)
+    _CACHE[key] = (time.monotonic(), value)
+
+
+# =========================================================
+# HELPER: Token budget trimming (no network calls)
+# =========================================================
+def trim_to_token_budget(raw_text: str, max_tokens: int = 1200) -> str:
+    """
+    Trims text to roughly `max_tokens` using the ~4 characters per token rule of thumb,
+    cutting at a sentence or line boundary where possible. Replaces the old chunker,
+    which made one Gemini count_tokens API call per sentence.
+    """
+    limit = max_tokens * 4
+    if len(raw_text) <= limit:
+        return raw_text.strip()
+
+    cut = raw_text[:limit]
+    boundary = max(cut.rfind("\n"), cut.rfind(". "))
+    if boundary > limit * 0.5:
+        cut = cut[: boundary + 1]
+    return cut.strip()
+
 
 # =========================================================
 # TOOL 1: YouTube Search Tool
 # =========================================================
+_youtube_client = None
+
+
+def _get_youtube_client(api_key: str):
+    global _youtube_client
+    if _youtube_client is None:
+        _youtube_client = build("youtube", "v3", developerKey=api_key, cache_discovery=False)
+    return _youtube_client
+
+
 @tool
 def search_youtube_videos(query: str, max_results: int = 2) -> str:
     """
     Searches YouTube for instructional or exercise videos.
     Returns title and URL pairs.
     """
-    if not YOUTUBE_API_KEY or YOUTUBE_API_KEY == "YOUR_YOUTUBE_API_KEY":
+    api_key = _env("YOUTUBE_API_KEY")
+    if not api_key:
         return "YouTube search is currently disabled (missing YOUTUBE_API_KEY)."
 
+    max_results = max(1, min(int(max_results), 5))
+    cache_key = ("yt", query.strip().lower(), max_results)
+    cached = _cache_get(cache_key)
+    if cached:
+        return cached
+
     try:
-        youtube = build("youtube", "v3", developerKey=YOUTUBE_API_KEY, cache_discovery=False)
-        
-        request = youtube.search().list(
+        response = _get_youtube_client(api_key).search().list(
             q=query,
             part="id,snippet",
             type="video",
-            maxResults=max_results
-        )
-        response = request.execute()
-        
+            maxResults=max_results,
+        ).execute()
+
         video_results = []
         for item in response.get("items", []):
             title = item["snippet"]["title"]
             video_id = item["id"]["videoId"]
-            video_url = f"https://www.youtube.com/watch?v={video_id}"
-            video_results.append(f"VIDEO_TITLE: {title} | VIDEO_URL: {video_url}")
-            
+            video_results.append(
+                f"VIDEO_TITLE: {title} | VIDEO_URL: https://www.youtube.com/watch?v={video_id}"
+            )
+
         if not video_results:
             return f"No verified video assets found for query: '{query}'."
-            
-        return "\n".join(video_results)
-        
+
+        result = "\n".join(video_results)
+        _cache_set(cache_key, result)
+        return result
+
     except Exception as e:
         return f"Error executing YouTube search tool: {str(e)}"
+
 
 # =========================================================
 # TOOL 2: Web Search & Scraping Tool
 # =========================================================
+_BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+}
+
+
+def _fetch_page_text(url: str) -> str:
+    """Returns cleaned article text for a URL, or '' if it can't be read."""
+    try:
+        page = requests.get(url, headers=_BROWSER_HEADERS, timeout=5)
+        if page.status_code != 200:
+            return ""
+        soup = BeautifulSoup(page.text, "html.parser")
+        for element in soup(["script", "style", "nav", "footer", "header", "aside", "form", "iframe"]):
+            element.decompose()
+
+        blocks = []
+        for tag in soup.find_all(["p", "li", "h1", "h2", "h3"]):
+            text = tag.get_text().strip()
+            if len(text) > 30:
+                blocks.append(text)
+        return trim_to_token_budget("\n".join(blocks), max_tokens=1200)
+    except Exception:
+        return ""
+
+
 @tool
 def search_and_scrape_recipe(query: str) -> str:
     """
     Queries Google Custom Search for recipes and parses content.
     """
-    if not GOOGLE_SEARCH_API_KEY or GOOGLE_SEARCH_API_KEY == "YOUR_GOOGLE_SEARCH_API_KEY":
-        return "Recipe search is currently disabled (missing GOOGLE_SEARCH_API_KEY)."
+    api_key = _env("GOOGLE_SEARCH_API_KEY")
+    cx = _env("GOOGLE_CX")
+    if not api_key or not cx:
+        return "Recipe search is currently disabled (missing GOOGLE_SEARCH_API_KEY or GOOGLE_CX)."
+
+    cache_key = ("recipe", query.strip().lower())
+    cached = _cache_get(cache_key)
+    if cached:
+        return cached
 
     try:
-        search_url = "https://www.googleapis.com/customsearch/v1"
-        params = {
-            "key": GOOGLE_SEARCH_API_KEY,
-            "cx": GOOGLE_CX,
-            "q": query,
-            "num": 1
-        }
-        search_response = requests.get(search_url, params=params, timeout=5).json()
-        
-        items = search_response.get("items", [])
+        response = requests.get(
+            "https://www.googleapis.com/customsearch/v1",
+            params={"key": api_key, "cx": cx, "q": query, "num": 3},
+            timeout=5,
+        )
+        data = response.json()
+
+        # Surface real API failures (quota, bad key) instead of calling them "no results".
+        if "error" in data:
+            reason = data["error"].get("message", "unknown error")
+            return f"Recipe search failed: {reason}"
+
+        items = data.get("items", [])
         if not items:
             return f"Could not locate recipe sources for query: '{query}'."
-            
-        target_link = items[0]["link"]
-        site_title = items[0]["title"]
-        
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        }
-        page_response = requests.get(target_link, headers=headers, timeout=5)
-        
-        if page_response.status_code != 200:
-            return f"Found resource ({target_link}) but content fetch failed."
-            
-        soup = BeautifulSoup(page_response.text, "html.parser")
-        
-        for element in soup(["script", "style", "nav", "footer", "header", "aside", "form", "iframe"]):
-            element.decompose()
-            
-        text_blocks = []
-        for tag in soup.find_all(['p', 'li', 'h1', 'h2', 'h3']):
-            text = tag.get_text().strip()
-            if len(text) > 30:
-                text_blocks.append(text)
-                
-        raw_scraped_body = "\n".join(text_blocks)
-        scraped_body = dynamic_token_chunker(raw_scraped_body, max_tokens=1200)
-        
-        output = (
-            f"SOURCE_WEBSITE: {site_title}\n"
-            f"SOURCE_URL: {target_link}\n\n"
-            f"RAW_SCRAPED_DATA:\n{scraped_body}"
-        )
-        return output
-        
+
+        # Try the top results until one can actually be read.
+        for item in items[:2]:
+            body = _fetch_page_text(item["link"])
+            if body:
+                result = (
+                    f"SOURCE_WEBSITE: {item['title']}\n"
+                    f"SOURCE_URL: {item['link']}\n\n"
+                    f"RAW_SCRAPED_DATA:\n{body}"
+                )
+                _cache_set(cache_key, result)
+                return result
+
+        links = ", ".join(i["link"] for i in items[:2])
+        return f"Found sources ({links}) but their content could not be read."
+
     except Exception as e:
         return f"Error executing recipe scraper tool: {str(e)}"
-
-# =========================================================
-# HELPER: Dynamic Token Chunker
-# =========================================================
-def dynamic_token_chunker(raw_text: str, model_name: str = "gemini-2.5-flash", max_tokens: int = 1500) -> str:
-    """
-    Trims raw text to specified token boundaries with safe fallback.
-    """
-    if not API_KEY or API_KEY.startswith("YOUR_"):
-        return raw_text[:2000]
-        
-    try:
-        client = genai.Client(api_key=API_KEY)
-        sentences = raw_text.split(". ")
-        current_chunk = []
-        
-        for sentence in sentences:
-            test_string = ". ".join(current_chunk + [sentence])
-            
-            response = client.models.count_tokens(
-                model=model_name,
-                contents=test_string,
-            )
-            token_count = response.total_tokens
-            
-            if token_count < max_tokens:
-                current_chunk.append(sentence)
-            else:
-                break 
-                
-        return ". ".join(current_chunk)
-    except Exception:
-        return raw_text[:2000]
