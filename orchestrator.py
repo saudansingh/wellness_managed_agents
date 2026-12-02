@@ -9,14 +9,39 @@ from agents import (
     run_dietitian_agent,
     run_general_chat_agent,
 )
-from database import get_user_profile_string, get_recent_history, save_chat_message
+from database import get_chat_context, save_chat_exchange, UserNotFoundError
 
-# Regex pattern matching for domain specialists
-TRAINER_PATTERNS = r"\b(workout|exercise|gym|lift|bench|squat|deadlift|biceps|triceps|chest|legs|cardio|hiit|sets|reps|pushup|pullup|training|workout plan)\b"
-YOGI_PATTERNS = r"\b(yoga|stretch|stretching|mobility|flexibility|pose|asana|hamstring|hip opener|joint pain|lower back)\b"
-DIETITIAN_PATTERNS = r"\b(diet|nutrition|calories|protein|macros|meal|recipe|eat|food|carbs|fat|calorie|supplement)\b"
+# Compiled once at import time
+TRAINER_RE = re.compile(
+    r"\b(workout|exercise|gym|lift|bench|squat|deadlift|biceps|triceps|chest|legs|cardio|hiit|sets|reps|pushup|pullup|training|workout plan)\b",
+    re.IGNORECASE,
+)
+YOGI_RE = re.compile(
+    r"\b(yoga|stretch|stretching|mobility|flexibility|pose|asana|hamstring|hip opener|joint pain|lower back)\b",
+    re.IGNORECASE,
+)
+DIETITIAN_RE = re.compile(
+    r"\b(diet|nutrition|calories|protein|macros|meal|recipe|eat|food|carbs|fat|calorie|supplement)\b",
+    re.IGNORECASE,
+)
 
 GREETINGS = {"hi", "hello", "hey", "good morning", "good evening", "good afternoon", "yo", "sup", "hi there", "hello there"}
+
+HISTORY_TURNS = 4  # user/assistant exchanges (the DB layer fetches 2 rows per turn)
+FALLBACK_REPLY = "Sorry, I couldn't put that together just now. Could you try asking again?"
+
+
+def detect_specialists(message: str) -> List[str]:
+    """Single source of truth for routing. Order matters: trainer runs first."""
+    selected = []
+    if TRAINER_RE.search(message):
+        selected.append("trainer")
+    if YOGI_RE.search(message):
+        selected.append("yogi")
+    if DIETITIAN_RE.search(message):
+        selected.append("dietitian")
+    return selected
+
 
 # =========================================================
 # 1. State Definition
@@ -30,47 +55,45 @@ class WellnessState(TypedDict):
     trainer_plan: str
     yogi_plan: str
     dietitian_plan: str
-    assembled_plan: str
     final_output: str
+
 
 # =========================================================
 # 2. Graph Node Functions
 # =========================================================
-def initialize_context_node(state: WellnessState) -> Dict[str, Any]:
-    profile = get_user_profile_string(state["user_id"])
-    history = get_recent_history(state["user_id"], turns=4) or "None"
-    return {
-        "user_profile": profile,
-        "recent_history": history,
-        "trainer_plan": "",
-        "yogi_plan": "",
-        "dietitian_plan": "",
-    }
+def _safe(label: str, fn, *args) -> str:
+    """One failing specialist should not take down the others."""
+    try:
+        return fn(*args)
+    except Exception:
+        print(f"⚠️ {label} agent failed:")
+        traceback.print_exc()
+        return ""
 
-def route_specialist_node(state: WellnessState) -> Dict[str, Any]:
-    msg = state["user_message"].lower()
-    selected = []
-
-    if re.search(TRAINER_PATTERNS, msg):
-        selected.append("trainer")
-    if re.search(YOGI_PATTERNS, msg):
-        selected.append("yogi")
-    if re.search(DIETITIAN_PATTERNS, msg):
-        selected.append("dietitian")
-
-    return {"required_agents": selected if selected else ["trainer"]}
 
 def trainer_node(state: WellnessState) -> Dict[str, Any]:
-    plan = run_trainer_agent(state["user_profile"], state["user_message"])
+    plan = _safe(
+        "trainer", run_trainer_agent,
+        state["user_profile"], state["user_message"], state["recent_history"],
+    )
     return {"trainer_plan": plan}
 
+
 def yogi_node(state: WellnessState) -> Dict[str, Any]:
-    plan = run_yogi_agent(state["user_profile"], state["user_message"], state.get("trainer_plan", ""))
+    plan = _safe(
+        "yogi", run_yogi_agent,
+        state["user_profile"], state["user_message"], state["trainer_plan"], state["recent_history"],
+    )
     return {"yogi_plan": plan}
 
+
 def dietitian_node(state: WellnessState) -> Dict[str, Any]:
-    plan = run_dietitian_agent(state["user_profile"], state["user_message"], state.get("trainer_plan", ""))
+    plan = _safe(
+        "dietitian", run_dietitian_agent,
+        state["user_profile"], state["user_message"], state["trainer_plan"], state["recent_history"],
+    )
     return {"dietitian_plan": plan}
+
 
 def compile_plan_node(state: WellnessState) -> Dict[str, Any]:
     sections = []
@@ -80,47 +103,50 @@ def compile_plan_node(state: WellnessState) -> Dict[str, Any]:
         sections.append(f"### 🧘 Yoga\n{state['yogi_plan']}")
     if state.get("dietitian_plan"):
         sections.append(f"### 🥗 Nutrition\n{state['dietitian_plan']}")
+    return {"final_output": "\n\n".join(sections)}
 
-    compiled = "\n\n".join(sections)
-    return {"assembled_plan": compiled, "final_output": compiled}
 
-def route_specialists_conditional(state: WellnessState) -> List[str]:
-    agents = state.get("required_agents", [])
-    mapping = {
-        "trainer": "trainer_node",
-        "yogi": "yogi_node",
-        "dietitian": "dietitian_node"
-    }
-    return [mapping[a] for a in agents if a in mapping]
+NODE_MAP = {"trainer": "trainer_node", "yogi": "yogi_node", "dietitian": "dietitian_node"}
 
-# Build Graph
+
+def entry_router(state: WellnessState) -> List[str]:
+    """If the trainer is needed it goes FIRST so yogi/dietitian can read its plan.
+    Otherwise the selected specialists run in parallel."""
+    agents = state["required_agents"]
+    if "trainer" in agents:
+        return ["trainer_node"]
+    return [NODE_MAP[a] for a in agents]
+
+
+def after_trainer(state: WellnessState) -> List[str]:
+    """Once the trainer is done, fan out to any other selected specialists in parallel."""
+    remaining = [NODE_MAP[a] for a in state["required_agents"] if a != "trainer"]
+    return remaining or ["compile_plan_node"]
+
+
+# Build Graph (routing and context loading happen before invoke, so no extra nodes needed)
 workflow = StateGraph(WellnessState)
-workflow.add_node("initialize_context_node", initialize_context_node)
-workflow.add_node("route_specialist_node", route_specialist_node)
 workflow.add_node("trainer_node", trainer_node)
 workflow.add_node("yogi_node", yogi_node)
 workflow.add_node("dietitian_node", dietitian_node)
 workflow.add_node("compile_plan_node", compile_plan_node)
 
-workflow.add_edge(START, "initialize_context_node")
-workflow.add_edge("initialize_context_node", "route_specialist_node")
-
 workflow.add_conditional_edges(
-    "route_specialist_node",
-    route_specialists_conditional,
-    {
-        "trainer_node": "trainer_node",
-        "yogi_node": "yogi_node",
-        "dietitian_node": "dietitian_node"
-    }
+    START,
+    entry_router,
+    {"trainer_node": "trainer_node", "yogi_node": "yogi_node", "dietitian_node": "dietitian_node"},
 )
-
-workflow.add_edge("trainer_node", "compile_plan_node")
+workflow.add_conditional_edges(
+    "trainer_node",
+    after_trainer,
+    {"yogi_node": "yogi_node", "dietitian_node": "dietitian_node", "compile_plan_node": "compile_plan_node"},
+)
 workflow.add_edge("yogi_node", "compile_plan_node")
 workflow.add_edge("dietitian_node", "compile_plan_node")
 workflow.add_edge("compile_plan_node", END)
 
 wellness_orchestrator = workflow.compile()
+
 
 # =========================================================
 # 3. Main Orchestration Logic
@@ -130,71 +156,55 @@ def execute_wellness_orchestration(user_id: str, user_message: str) -> str:
     if not cleaned_message:
         return "How can I help you today?"
 
-    msg_lower = cleaned_message.lower().strip("!.,?")
-    history = get_recent_history(user_id, turns=4)
-    is_returning_user = bool(history)
+    # One DB checkout for profile + history. Raises if the user was never onboarded.
+    profile, history = get_chat_context(user_id, turns=HISTORY_TURNS)
+    if profile is None:
+        raise UserNotFoundError(user_id)
 
-    # ---------------------------------------------------------
-    # 1. Simple Greetings -> Immediate Context-Aware Reply
-    # ---------------------------------------------------------
+    msg_lower = cleaned_message.lower().strip("!.,?")
+
+    # 1. Simple greetings -> instant canned reply (0 LLM calls)
     if msg_lower in GREETINGS:
-        if is_returning_user:
+        if history:
             response = "Hey, great to see you back! How are you feeling today?"
         else:
             response = "Hello! I'm your wellness companion. How can I help you today?"
-
-        save_chat_message(user_id, "user", cleaned_message)
-        save_chat_message(user_id, "assistant", response)
+        save_chat_exchange(user_id, cleaned_message, response)
         return response
 
-    # ---------------------------------------------------------
-    # 2. Check if the query requires specific wellness specialists
-    # ---------------------------------------------------------
-    is_specialist_query = bool(
-        re.search(TRAINER_PATTERNS, msg_lower) or
-        re.search(YOGI_PATTERNS, msg_lower) or
-        re.search(DIETITIAN_PATTERNS, msg_lower)
-    )
+    # 2. Decide routing ONCE
+    required_agents = detect_specialists(msg_lower)
 
-    # ---------------------------------------------------------
-    # 3. Casual Conversation / Check-ins -> Single Fast LLM Call
-    # ---------------------------------------------------------
-    if not is_specialist_query:
-        profile = get_user_profile_string(user_id)
+    # 3. Casual conversation -> single fast LLM call
+    if not required_agents:
         final_output = run_general_chat_agent(
             user_message=cleaned_message,
             recent_history=history,
-            user_profile=profile
+            user_profile=profile,
         )
-        save_chat_message(user_id, "user", cleaned_message)
-        save_chat_message(user_id, "assistant", final_output)
+        if not final_output:
+            return FALLBACK_REPLY  # not saved, so history never gets a dangling turn
+        save_chat_exchange(user_id, cleaned_message, final_output)
         return final_output
 
-    # ---------------------------------------------------------
-    # 4. Specialist Workouts / Stretches / Nutrition -> Graph Execution
-    # ---------------------------------------------------------
-    try:
-        initial_inputs: WellnessState = {
-            "user_id": user_id,
-            "user_message": cleaned_message,
-            "user_profile": "",
-            "recent_history": "",
-            "required_agents": [],
-            "trainer_plan": "",
-            "yogi_plan": "",
-            "dietitian_plan": "",
-            "assembled_plan": "",
-            "final_output": "",
-        }
+    # 4. Specialist query -> graph
+    initial_inputs: WellnessState = {
+        "user_id": user_id,
+        "user_message": cleaned_message,
+        "user_profile": profile,
+        "recent_history": history or "None",
+        "required_agents": required_agents,
+        "trainer_plan": "",
+        "yogi_plan": "",
+        "dietitian_plan": "",
+        "final_output": "",
+    }
 
-        final_state = wellness_orchestrator.invoke(initial_inputs)
-        final_output = final_state.get("final_output", "How can I help with your workouts or diet?")
+    final_state = wellness_orchestrator.invoke(initial_inputs)
+    final_output = final_state.get("final_output", "")
 
-        save_chat_message(user_id, "user", cleaned_message)
-        save_chat_message(user_id, "assistant", final_output)
+    if not final_output:
+        return FALLBACK_REPLY  # every specialist failed or returned nothing; don't save
 
-        return final_output
-
-    except Exception as e:
-        traceback.print_exc()
-        raise Exception(f"Orchestration failure: {str(e)}")
+    save_chat_exchange(user_id, cleaned_message, final_output)
+    return final_output
