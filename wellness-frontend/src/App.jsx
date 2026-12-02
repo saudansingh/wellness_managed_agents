@@ -5,49 +5,100 @@ import './index.css';
 // Configurable API base URL with safe optional chaining
 const API_BASE_URL = import.meta.env?.VITE_API_URL || 'http://127.0.0.1:8000';
 
+const PROFILE_KEY = 'wellness_profile';
+const EMPTY_PROFILE = { userId: '', age: '', weight: '', injuries: 'None', goals: '' };
+
+// ---------------------------------------------------------
+// Helpers (outside the component so they are created once)
+// ---------------------------------------------------------
+function loadSavedProfile() {
+  try {
+    const raw = localStorage.getItem(PROFILE_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    return p && p.userId && p.age && p.weight ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistProfile(profile) {
+  try {
+    localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
+  } catch {
+    /* storage unavailable (private mode, quota): the app still works, just without memory */
+  }
+}
+
+// Never throws: always resolves to { ok: true } or { ok: false, error }
+async function saveProfile(profile) {
+  try {
+    const response = await fetch(`${API_BASE_URL}/api/save-profile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(profile),
+    });
+    if (!response.ok) {
+      const errBody = await response.json().catch(() => ({}));
+      throw new Error(errBody.detail || `Server responded with ${response.status}`);
+    }
+    return { ok: true };
+  } catch (error) {
+    console.error('Profile save failed:', error);
+    return { ok: false, error: error.message };
+  }
+}
+
 export default function App() {
-  const [screen, setScreen] = useState('onboarding');
-  const [profile, setProfile] = useState({ userId: '', age: '', weight: '', injuries: 'None', goals: '' });
-  const [messages, setMessages] = useState([]);
+  const [profile, setProfile] = useState(() => loadSavedProfile() || EMPTY_PROFILE);
+  // Returning users skip the form entirely
+  const [screen, setScreen] = useState(() => (loadSavedProfile() ? 'chat' : 'onboarding'));
+  const [messages, setMessages] = useState(() => {
+    const saved = loadSavedProfile();
+    return saved
+      ? [{ sender: 'ai', text: `Welcome back, **${saved.userId}**! Ask me anything about your fitness or diet targets.` }]
+      : [];
+  });
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [loadingStatus, setLoadingStatus] = useState('Thinking...');
   const chatEndRef = useRef(null);
+  const savePromiseRef = useRef(null); // the in-flight (or last) profile save
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isLoading]);
 
-  const handleOnboardingSubmit = async (e) => {
+  // Wake the server and the database while the user is still filling in the form,
+  // so a cold start is paid here instead of on their first click.
+  useEffect(() => {
+    fetch(`${API_BASE_URL}/health/db`).catch(() => {});
+  }, []);
+
+  const handleOnboardingSubmit = (e) => {
     e.preventDefault();
     if (!profile.userId || !profile.age || !profile.weight) {
       alert("Please fill out the required fields!");
       return;
     }
-    setIsLoading(true);
-    setLoadingStatus("Synchronizing profile vectors...");
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/save-profile`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(profile),
-      });
 
-      // Explicitly check response status (new code logic)
-      if (!response.ok) {
-        const errBody = await response.json().catch(() => ({}));
-        throw new Error(errBody.detail || `Server responded with ${response.status}`);
+    persistProfile(profile);
+
+    // Save in the background and enter the chat immediately.
+    const pending = saveProfile(profile);
+    savePromiseRef.current = pending;
+
+    setMessages([{ sender: 'ai', text: `Welcome **${profile.userId}**! Your profile is loaded. Ask me anything about your fitness or diet targets!` }]);
+    setScreen('chat');
+
+    pending.then((result) => {
+      if (!result.ok && savePromiseRef.current === pending) {
+        setMessages(prev => [...prev, {
+          sender: 'ai',
+          text: `⚠️ **Couldn't save your profile.** (${result.error}). I'll try again when you send your first message.`,
+        }]);
       }
-
-      setMessages([{ sender: 'ai', text: `Welcome **${profile.userId}**! Your profile is loaded. Ask me anything about your fitness or diet targets!` }]);
-      setScreen('chat');
-    } catch (error) {
-      console.error("Profile save failed:", error);
-      setMessages([{ sender: 'ai', text: `⚠️ **Couldn't save your profile.** (${error.message}). You can still explore the interface, but responses may not work until this is fixed.` }]);
-      setScreen('chat');
-    } finally {
-      setIsLoading(false);
-    }
+    });
   };
 
   const handleSendMessage = async (e) => {
@@ -58,9 +109,20 @@ export default function App() {
     setInput('');
     setMessages(prev => [...prev, { sender: 'user', text: userMessage }]);
     setIsLoading(true);
-    setLoadingStatus('Thinking...'); // Clean, generic loading state
+    setLoadingStatus('Thinking...');
 
     try {
+      // The backend rejects chat for unknown users, so make sure the profile save finished.
+      let saved = savePromiseRef.current ? await savePromiseRef.current : { ok: true };
+      if (!saved.ok) {
+        savePromiseRef.current = saveProfile(profile); // one retry
+        saved = await savePromiseRef.current;
+      }
+      if (!saved.ok) {
+        setMessages(prev => [...prev, { sender: 'ai', text: `❌ Your profile couldn't be saved: ${saved.error}` }]);
+        return;
+      }
+
       const response = await fetch(`${API_BASE_URL}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -203,7 +265,7 @@ export default function App() {
               </div>
             </div>
           ))}
-          
+
           {isLoading && (
             <div className="message-row ai">
               <div className="loading-bubble">
