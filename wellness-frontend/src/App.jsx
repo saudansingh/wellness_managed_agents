@@ -6,6 +6,7 @@ import './index.css';
 const API_BASE_URL = import.meta.env?.VITE_API_URL || 'http://127.0.0.1:8000';
 
 const PROFILE_KEY = 'wellness_profile';
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // how long a saved session lasts (24 hours)
 const EMPTY_PROFILE = { userId: '', age: '', weight: '', injuries: 'None', goals: '' };
 
 // ---------------------------------------------------------
@@ -15,8 +16,13 @@ function loadSavedProfile() {
   try {
     const raw = localStorage.getItem(PROFILE_KEY);
     if (!raw) return null;
-    const p = JSON.parse(raw);
-    return p && p.userId && p.age && p.weight ? p : null;
+    const { profile, savedAt } = JSON.parse(raw);
+    const fresh = savedAt && Date.now() - savedAt < SESSION_TTL_MS;
+    if (!fresh || !profile?.userId || !profile.age || !profile.weight) {
+      localStorage.removeItem(PROFILE_KEY); // expired or from the old format
+      return null;
+    }
+    return profile;
   } catch {
     return null;
   }
@@ -24,7 +30,7 @@ function loadSavedProfile() {
 
 function persistProfile(profile) {
   try {
-    localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
+    localStorage.setItem(PROFILE_KEY, JSON.stringify({ profile, savedAt: Date.now() }));
   } catch {
     /* storage unavailable (private mode, quota): the app still works, just without memory */
   }
@@ -64,6 +70,8 @@ export default function App() {
   const [loadingStatus, setLoadingStatus] = useState('Thinking...');
   const chatEndRef = useRef(null);
   const savePromiseRef = useRef(null); // the in-flight (or last) profile save
+  // Last profile the user actually confirmed. Null until they have entered the chat once.
+  const [committedProfile, setCommittedProfile] = useState(() => loadSavedProfile());
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -83,6 +91,7 @@ export default function App() {
     }
 
     persistProfile(profile);
+    setCommittedProfile(profile);
 
     // Save in the background and enter the chat immediately.
     const pending = saveProfile(profile);
@@ -148,6 +157,21 @@ export default function App() {
     }
   };
 
+  const handleBackToChat = () => {
+    setProfile(committedProfile); // discard unsaved edits
+    setScreen('chat');
+  };
+
+  const handleLogout = () => {
+    try { localStorage.removeItem(PROFILE_KEY); } catch { /* ignore */ }
+    savePromiseRef.current = null;
+    setCommittedProfile(null);
+    setMessages([]);
+    setInput('');
+    setProfile(EMPTY_PROFILE);
+    setScreen('onboarding');
+  };
+
   const handleClearHistory = () => {
     if (window.confirm("Purge conversational matrix log data?")) {
       setMessages([]);
@@ -158,6 +182,11 @@ export default function App() {
     return (
       <div className="matrix-container">
         <div className="wellness-card">
+          {committedProfile && (
+            <button type="button" onClick={handleBackToChat} className="back-btn" style={{ marginBottom: '12px' }}>
+              ← Back to chat
+            </button>
+          )}
           <div style={{ textAlign: 'center' }}>
             <div className="header-badge">🧬</div>
             <h2 className="matrix-title">Setup Your Engine</h2>
@@ -237,6 +266,10 @@ export default function App() {
 
         <button onClick={handleClearHistory} className="purge-btn">
           Purge Chat Memory
+        </button>
+
+        <button onClick={handleLogout} className="purge-btn">
+          Log Out
         </button>
       </aside>
 
